@@ -1,0 +1,90 @@
+name: Windows installer
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'GSquadJ3lly/Nexaverse'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Validate release tag and source branch
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($version -notmatch '^\d+\.\d+\.\d+$' -or $env:GITHUB_REF_NAME -ne "v$version") {
+            throw 'The release tag must match the stable version in package.json.'
+          }
+          git merge-base --is-ancestor HEAD origin/main
+          if ($LASTEXITCODE -ne 0) { throw 'Release tags must point to a commit on main.' }
+      - run: npm ci
+      - name: Test Discord access and updater guard
+        run: node --test discord-membership.test.cjs discord-required.test.cjs services-admin.test.cjs updates-startup.test.cjs
+      - name: Build unsigned test installer
+        if: github.ref_type != 'tag'
+        env:
+          NEXAVERSE_DISCORD_INVITE: ${{ vars.NEXAVERSE_DISCORD_INVITE }}
+        run: npm run build:preview
+      - name: Build signed release installer
+        if: github.ref_type == 'tag'
+        env:
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          NEXAVERSE_SIGNING_PUBLISHER: ${{ vars.NEXAVERSE_SIGNING_PUBLISHER }}
+          NEXAVERSE_DISCORD_INVITE: ${{ vars.NEXAVERSE_DISCORD_INVITE }}
+        run: npm run build:release
+      - name: Verify the signed release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $setup = 'dist/Nexaverse-Own-Setup.exe'
+          $signature = Get-AuthenticodeSignature -LiteralPath $setup
+          if ($signature.Status -ne 'Valid') { throw 'The installer signature is not trusted.' }
+          foreach ($file in 'dist/latest.yml', 'dist/Nexaverse-Own-Setup.exe.blockmap') {
+            if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing $file" }
+          }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: nexaverse-windows
+          if-no-files-found: error
+          path: |
+            dist/Nexaverse-Own-Setup.exe
+            dist/Nexaverse-Own-Setup.exe.blockmap
+            dist/latest.yml
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: nexaverse-windows
+          path: release
+      - name: Publish installer and update metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            release/Nexaverse-Own-Setup.exe release/Nexaverse-Own-Setup.exe.blockmap release/latest.yml \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Nexaverse $GITHUB_REF_NAME" --generate-notes

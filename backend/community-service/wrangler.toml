@@ -1,0 +1,9 @@
+name = "nexaverse-own-community"
+main = "worker/index.js"
+compatibility_date = "2026-11-15"
+workers_dev = true
+preview_urls = false
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "nexaverse-own-community-data"

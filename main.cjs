@@ -1,0 +1,169 @@
+const {app,BrowserWindow,ipcMain,dialog,shell,screen}=require('electron');
+const fsSync=require('node:fs');
+const services=require('./services-config.cjs');
+const {build}=require('./package.json');
+const fs=require('node:fs/promises'),path=require('node:path'),{spawn}=require('node:child_process');
+let win,controllerPicker,controllerInputMode=false;
+const userData=path.join(app.getPath('appData'),build.appId);
+const sessionData=path.join(userData,'session');
+fsSync.mkdirSync(sessionData,{recursive:true});
+app.setName(build.productName);
+app.setAppUserModelId(build.appId);
+app.setPath('userData',userData);
+app.setPath('sessionData',sessionData);
+const crashLogger=require('./crash-logger.cjs').create({userData:app.getPath('userData'),version:require('./package.json').version});let recordingCrash=false;
+function recordCrash(event,details){if(recordingCrash)return;recordingCrash=true;crashLogger.write(event,details).then(report=>{if(win&&!win.isDestroyed())dialog.showMessageBox(win,{type:'error',title:'NEXAVERSE crash report saved',message:'NEXAVERSE encountered a problem.',detail:`A diagnostic report was saved. Send this file to support:\n${report}`,buttons:['OK']}).catch(()=>{})}).catch(()=>{}).finally(()=>{recordingCrash=false});}
+process.on('uncaughtException',error=>recordCrash('main-process-uncaught-exception',{error}));process.on('unhandledRejection',reason=>recordCrash('main-process-unhandled-rejection',{reason}));app.on('render-process-gone',(_,webContents,details)=>recordCrash('renderer-process-gone',{reason:details.reason,exitCode:details.exitCode}));app.on('child-process-gone',(_,details)=>recordCrash('child-process-gone',{type:details.type,reason:details.reason,exitCode:details.exitCode,serviceName:details.serviceName}));
+const catalog=require('./catalog.json'),discord=require('./discord-auth.cjs'),activity=require('./activity.cjs');
+const discordMembership=require('./discord-membership.cjs').create({identity:discord,guildId:services.discord.guildId});
+const discordEntry=require('./discord-required.cjs').create({identity:discord,membership:discordMembership,notify:state=>{win?.webContents.send('discord-entry-state',state);if(!state.entered)controllerPicker?.cancel()}});
+const handleIpc=(channel,handler)=>discordEntry.register(ipcMain,channel,handler);
+const servicesAdmin=require('./services-admin.cjs');
+const adminConfig=servicesAdmin.create();
+async function administer(event, action){
+  if(app.isPackaged||!services.adminDiscordRoleId||event.sender!==win?.webContents)throw Error('Local administration is unavailable.');
+  await discordEntry.requireRole(services.adminDiscordRoleId);
+  return action();
+}
+const nba23=require('./nba23-runtime.cjs').create({runtimeRoot:app.isPackaged?path.join(process.resourcesPath,'ps5-kyty-nba23'):path.join(__dirname,'runtime','ps5-kyty-nba23-candidate'),userData:app.getPath('userData'),verifyDiscord:async()=>{const before=await discord.status();if(!before.linked)throw Error('Link Discord to play NBA 2K23 NEXT GEN.');const token=await discord.accessToken();const response=await fetch('https://discord.com/api/v10/users/@me',{headers:{Authorization:'Bearer '+token},signal:AbortSignal.timeout(12000)});if(!response.ok)throw Error('Reconnect Discord to play NBA 2K23 NEXT GEN.');const user=await response.json(),after=await discord.status();if(!after.linked||user.id!==before.user.id||user.id!==after.user.id)throw Error('Discord account changed. Please retry.');return user;}});
+function bundledExecutable(id){return id==='cb-launcher'?path.join(app.isPackaged?process.resourcesPath:path.join(__dirname,'runtime'),'cb-launcher','CB LAUNCHER.exe'):null;}
+const portheon=require('./portheon-runtime.cjs').create({runtimeRoot:app.isPackaged?path.join(process.resourcesPath,'portheon'):path.join(__dirname,'runtime','portheon'),userData:app.getPath('userData')});
+const nba23Session=require('./nba23-session.cjs').create({diagnostics:process.env.NEXAVERSE_NBA23_DIAGNOSTICS==='1',cloudAccessToken:async id=>{const account=await discord.status();if(!account.linked||account.user.id!==id)throw Error('Discord account changed. Retry NBA 2K23.');return discord.accessToken()}});
+const secondSonModule=require('./second-son-runtime.cjs');
+const secondSon=secondSonModule.create({runtimeRoot:app.isPackaged?path.join(process.resourcesPath,'shadps4-second-son'):path.join(__dirname,'runtime','shadps4-second-son'),userData:app.getPath('userData')});
+const rpcs3Module=require('./rpcs3-runtime.cjs');
+const rpcs3=rpcs3Module.create({runtimeRoot:app.isPackaged?path.join(process.resourcesPath,'rpcs3'):path.join(__dirname,'runtime','rpcs3'),userData:app.getPath('userData')});
+const yuzuModule=require('./yuzu-runtime.cjs');
+const yuzu=yuzuModule.create({runtimeRoot:app.isPackaged?path.join(process.resourcesPath,'yuzu'):path.join(__dirname,'runtime','yuzu'),userData:app.getPath('userData')});
+const defJamModule=require('./def-jam-runtime.cjs');
+const defJam=defJamModule.create({runtimeRoot:app.isPackaged?path.join(process.resourcesPath,'def-jam'):path.join(__dirname,'runtime','def-jam')});
+const ps5GenericModule=require('./ps5-generic-runtime.cjs');
+const ps5Generic=ps5GenericModule.create({runtimeRoot:app.isPackaged?path.join(process.resourcesPath,'ps5-kyty'):path.join(__dirname,'runtime','ps5-kyty'),userData:app.getPath('userData')});
+const gta6Module=require('./gta6-runtime.cjs');
+const gta6=gta6Module.create({runtimeRoot:app.isPackaged?path.join(process.resourcesPath,'nexa-gta'):path.join(__dirname,'runtime','nexa-gta-victory'),appData:userData,localAppData:path.join(userData,'local-runtime')});
+function folderRuntime(id){return id==='nba-2k23-next-gen'?nba23:ps5GenericModule.supports(id)?ps5Generic:secondSonModule.supports(id)?secondSon:rpcs3Module.supports(id)?rpcs3:null;}
+function folderConsole(id){return rpcs3Module.supports(id)?'PS3':secondSonModule.supports(id)?'PS4':'PS5';}
+const homeOrder=require('./library-order.cjs').create({statePath:path.join(app.getPath('userData'),'home-order-v48.json')});
+const ownsInstance=app.requestSingleInstanceLock();if(!ownsInstance)app.quit();
+app.on('second-instance',()=>{if(!win)return;if(win.isMinimized())win.restore();win.show();win.focus()});
+const launchingGames=new Set();let restoreBounds,borderlessFull=true;const sessions=new Map();let activeUploads=0,pendingLaunches=0;const db=()=>path.join(app.getPath('userData'),'library.json');
+async function read(){try{const saved=JSON.parse(await fs.readFile(db(),'utf8')).filter(g=>g.id!=='nba-2k22-next-gen'&&g.id!=='wii-sports-resort'),listed=catalog.map(g=>{const stored=saved.find(x=>x.id===g.id),item={...g,seconds:0,...stored,...(g.id==='jak-3'?{name:g.name}:{}),art:g.art,background:g.background,pairingPending:g.pairingPending,trophiesPending:g.trophiesPending,libraryUntilLinked:g.libraryUntilLinked,steamAchievementsOnly:g.steamAchievementsOnly,...(bundledExecutable(g.id)?{exe:bundledExecutable(g.id)}:{})};if(g.id==='ufc-6')Object.assign(item,{exe:stored?.gameDirectory?portheon.executable():undefined,gameDirectory:stored?.gameDirectory});if(g.id===defJamModule.GAME_ID)item.exe=stored?.isoFile?defJam.executable():undefined;if(yuzuModule.supports(g.id))item.exe=stored?.gameFile?yuzu.executable():undefined;if(folderRuntime(g.id)){if(stored?.gameDirectory)item.exe=folderRuntime(g.id).executable();else if(g.id===secondSonModule.GAME_ID||rpcs3Module.supports(g.id))item.exe=undefined}return item});return await Promise.all([...listed,...saved.filter(g=>!catalog.some(c=>c.id===g.id))].map(async g=>g.id==='gta-vi'?{...g,...await gta6.libraryState(g)}:g))}catch{return catalog.map(g=>{const item={...g,seconds:0},bundled=bundledExecutable(g.id);if(bundled)item.exe=bundled;return item})}}
+async function save(items){await fs.mkdir(app.getPath('userData'),{recursive:true});await fs.writeFile(db()+'.tmp',JSON.stringify(items));await fs.rename(db()+'.tmp',db())}
+let queue=Promise.resolve();function edit(fn){const next=queue.then(async()=>{const items=await read();const result=await fn(items);await save(items);return result});queue=next.catch(()=>{});return next}
+function checkpointPlaytime(){if(!sessions.size)return Promise.resolve();return edit(items=>{const now=Date.now();for(const game of items){const started=sessions.get(game.id);if(started){game.seconds=(game.seconds||0)+Math.max(0,(now-started)/1000);sessions.set(game.id,now)}}})}
+let quittingAfterCheckpoint=false;app.on('before-quit',e=>{if(quittingAfterCheckpoint||!ownsInstance)return;e.preventDefault();quittingAfterCheckpoint=true;Promise.all([checkpointPlaytime(),nba23Session.close(),activity.flush(),require('./steam-progress.cjs').flush()]).catch(()=>{}).finally(()=>app.quit())});
+function publishPlaying(){const id=[...sessions.keys()].at(-1);try{require('./discord-social.cjs').setPlaying(id||null)}catch{}}
+function currentPlaytime(game){const started=sessions.get(game.id);return {...game,seconds:(game.seconds||0)+(started?Math.max(0,(Date.now()-started)/1000):0)}}
+function filledScreen(){if(!win||win.isMinimized())return false;const b=win.getBounds(),d=screen.getDisplayMatching(b).bounds;return ['x','y','width','height'].every(k=>Math.abs(b[k]-d[k])<3)}
+app.whenReady().then(()=>{if(!ownsInstance)return;activity.start(app.getPath('userData'));
+async function pollDiscordAccess(){
+ let delay=30000;
+ try {
+  const {membership}=await discordEntry.refreshAccess({forceMembership:false});
+  const retry=Date.parse(membership.retryAt||'')-Date.now();
+  if(retry>0)delay=Math.min(retry,delay);
+ } catch {}
+ setTimeout(pollDiscordAccess,delay).unref();
+}
+setTimeout(pollDiscordAccess,30000).unref();
+controllerPicker=require('./controller-picker.cjs').create({BrowserWindow,register:handleIpc,home:app.getPath('home')});
+const nativeOpenDialog=dialog.showOpenDialog.bind(dialog);dialog.showOpenDialog=(owner,options)=>{if(controllerInputMode&&controllerPicker&&owner===win)return controllerPicker.open(owner,options);return nativeOpenDialog(owner,options)};
+ipcMain.on('controller-input-mode',(event,mode)=>{if((event.sender===win?.webContents||controllerPicker?.owns(event.sender))&&typeof mode==='boolean')controllerInputMode=mode});
+const downloadSiteIds=new Set([
+ 'steamrip','steamunlocked','gog','marioKartWorld','jakAndDaxter','littleBigPlanet','slyCollection',
+ 'infamousOne','ufcSix','killzoneShadowFall','zeldaOcarinaOfTime','nba2k23Indie','allIndieBuilds',
+]);
+function openConfiguredLink(id){
+ const url=services.links[id]||(id==='gog'?'https://www.gog.com/':'');
+ if(!url)throw Error('This link is not configured in services.local.json.');
+ return shell.openExternal(url);
+}
+ handleIpc('open-download-site',(_,id)=>{
+  if(!downloadSiteIds.has(id))throw Error('Unknown download destination.');
+  return openConfiguredLink(id);
+ });
+ handleIpc('open-second-son-website',()=>openConfiguredLink('secondSon'));
+ handleIpc('steam-status',()=>require('./steam-auth.cjs').status(true));
+ handleIpc('steam-connect',async()=>{const result=await require('./steam-auth.cjs').connect();if(result.ok&&result.cloudLinked)syncSteamGames().catch(()=>{});return result});
+ handleIpc('steam-disconnect',async()=>{const result=await require('./steam-auth.cjs').disconnect();await require('./steam-progress.cjs').clear();win?.webContents.send('library-changed');return result});
+ handleIpc('steam-sync',()=>syncSteamGames());
+ handleIpc('steam-progress',async(_,id,force)=>{if(!(await read()).some(g=>g.id===id))return null;const progress=require('./steam-progress.cjs');if(force){const result=await progress.refresh(id);win?.webContents.send('library-changed');return result}return progress.get(id)});
+ let steamSyncJob=null;async function syncSteamGames(){if(steamSyncJob)return steamSyncJob;steamSyncJob=runSteamSync();try{return await steamSyncJob}finally{steamSyncJob=null}}
+ async function runSteamSync(){const account=await require('./steam-auth.cjs').status();if(!account.linked||!account.cloudLinked)return {synced:0,errors:[account.message||'Link Steam while Discord is connected to enable achievement sync.']};const errors=[];try{await require('./steam-progress.cjs').refreshPlaytime()}catch(e){errors.push('Playtime: '+e.message)}const items=await require('./steam-progress.cjs').syncCandidates(await read());let synced=0;for(let i=0;i<items.length;i+=3)await Promise.all(items.slice(i,i+3).map(async g=>{try{const result=await require('./steam-progress.cjs').refresh(g.id);if(!result.mapped.length)throw Error('Steam returned achievements, but this edition has no supported achievement matches.');synced++}catch(e){errors.push(g.name+': '+e.message)}}));win?.webContents.send('library-changed');return {synced,errors}}
+ const steamStartup=setTimeout(()=>syncSteamGames().catch(()=>{}),10000);steamStartup.unref();const steamTimer=setInterval(()=>syncSteamGames().catch(()=>{}),600000);steamTimer.unref();
+ handleIpc('launcher-activity',()=>activity.status());
+ handleIpc('check-updates',()=>require('./updates.cjs').check());
+ handleIpc('update-status',()=>require('./updates.cjs').status());
+ handleIpc('download-update',()=>require('./updates.cjs').download());
+ handleIpc('install-update',()=>{if(sessions.size)throw Error('Close your running games before restarting to update.');return require('./updates.cjs').install()});
+ require('./updates.cjs').start({canInstall:()=>sessions.size===0&&activeUploads===0&&pendingLaunches===0,waitingReason:()=>sessions.size||pendingLaunches?'Waiting for your running games to close before restarting.':'Waiting for your screenshot upload to finish before restarting.',beforeInstall:async()=>{await activity.flush();await queue},onState:state=>{if(win&&!win.isDestroyed())win.webContents.send('update-state',state)}});
+ require('./save-monitor.cjs').start(read);
+ const playtimeTimer=setInterval(()=>{checkpointPlaytime().catch(()=>{})},30000);playtimeTimer.unref();
+ handleIpc('trophy-list',async(_,id)=>{const game=catalog.find(g=>g.id===id);if(game?.trophiesPending)return {title:game.name+' Trophies',trophies:[],pending:true,source:require('./trophies.json')[id]?.source||null,progress:null};const data=require('./trophies.json')[id];if(!data)throw Error('Trophy list unavailable.');return {...data,steamSupported:Boolean(require('./steam-trophy-map.json')[id]),progress:await require('./steam-progress.cjs').get(id)}});
+ handleIpc('trophy-source',(_,id,trophyId)=>{const data=require('./trophies.json')[id];if(!data)throw Error('Trophy list unavailable.');const url=trophyId==='playstation'?data.playstationSource:trophyId?data.trophies.find(t=>t.id===trophyId)?.source:data.source;if(!url||!['https://www.playstationtrophies.org','https://www.xboxachievements.com','https://steamcommunity.com','https://www.completionism.ca','https://pstrophytracker.com'].includes(new URL(url).origin))throw Error('Invalid trophy source.');return shell.openExternal(url)});
+ handleIpc('save-status',async(_,id,force)=>{const game=(await read()).find(g=>g.id===id);if(!game)throw Error('Game not found.');return require('./save-monitor.cjs').status(game,force===true)});
+ handleIpc('save-directory',async(_,id)=>{if(!(await read()).some(g=>g.id===id))throw Error('Game not found.');const result=await dialog.showOpenDialog(win,{title:'Choose this game’s save folder',properties:['openDirectory']});if(result.canceled)return null;await edit(items=>{items.find(g=>g.id===id).saveDirectory=result.filePaths[0]});const game=(await read()).find(g=>g.id===id);return require('./save-monitor.cjs').status(game,true)});
+ handleIpc('open-discord-friends',()=>shell.openExternal('https://discord.com/channels/@me'));
+ const windowDrag=require('./window-drag.cjs')({getWindow:()=>win,screen,canDrag:()=>!filledScreen()});
+ handleIpc('window-drag-start',(event,point)=>{if(event.sender!==win?.webContents)return false;return windowDrag.start(point)});
+ handleIpc('window-drag-end',(event,point)=>{if(event.sender===win?.webContents)windowDrag.stop(point)});
+ handleIpc('window-state',()=>({filled:filledScreen(),minimized:win.isMinimized()}));
+ handleIpc('window-action',(_,action)=>{if(action==='minimize'){win.minimize();return}if(action==='maximize'){if(filledScreen()||win.isMaximized()||win.isFullScreen()){win.setFullScreen(false);if(win.isMaximized())win.unmaximize();win.setBounds(restoreBounds);borderlessFull=false}else{restoreBounds=win.getBounds();win.setBounds(screen.getDisplayMatching(restoreBounds).bounds);borderlessFull=true}}else if(action==='close')win.close();else if(action==='restart'){if(sessions.size||pendingLaunches||activeUploads)throw Error('Close running games and wait for transfers before restarting the launcher.');if(require('./updates.cjs').status().status==='installing')throw Error('An update is already restarting the launcher.');app.relaunch();app.quit()}});
+ handleIpc('discord-status',()=>discordEntry.status());
+ handleIpc('local-admin-settings',event=>administer(event,()=>adminConfig.settings()));
+ handleIpc('local-admin-save',(event,form)=>administer(event,()=>adminConfig.save(form)));
+ handleIpc('local-admin-test-community',(event,address)=>administer(event,()=>adminConfig.testCommunity(address)));
+ handleIpc('discord-membership-refresh',()=>discordEntry.refreshAccess());
+ handleIpc('discord-enter',()=>discordEntry.enter());
+ handleIpc('discord-lock',()=>discordEntry.lock());
+ const mutual=require('./mutual-friends.cjs')({identity:discord,social:require('./discord-social.cjs'),community:require('./community.cjs')});
+ const mutualTimer=setInterval(()=>mutual.sync().catch(()=>{}),30000);mutualTimer.unref();
+ handleIpc('mutual-friends',(_,id)=>{if(!/^\d{17,20}$/.test(id))throw Error('Invalid profile.');return mutual.get(id)});
+ const linkDiscord=require('./discord-link.cjs')({identity:discord,social:require('./discord-social.cjs')});
+ handleIpc('discord-connect',async()=>{try{return await linkDiscord()}finally{win?.webContents.send('discord-entry-state',await discordEntry.status())}});
+ handleIpc('discord-link-status',()=>discord.linkStatus());
+ handleIpc('discord-link-open',()=>discord.openAuthorization());
+ handleIpc('discord-link-copy',()=>discord.copyAuthorization());
+ handleIpc('discord-link-cancel',()=>discord.cancelLink());
+ handleIpc('discord-logout',async()=>{await mutual.remove();await require('./discord-social.cjs').disconnect();await discord.logout();return discordEntry.lock()});
+ handleIpc('community-leaderboard',()=>require('./community.cjs').leaderboard());
+ handleIpc('community-online-count',()=>require('./community.cjs').onlineCount());
+ handleIpc('community-profile',(_,id)=>require('./community.cjs').profile(id));
+ handleIpc('community-save',async(_,prefs)=>require('./community.cjs').save({about:typeof prefs?.about==='string'?prefs.about:undefined,status:prefs?.status,games:(await require('./steam-progress.cjs').enrich((await read()).map(currentPlaytime))).filter(g=>g.exe||g.seconds>0).map(g=>({id:g.id,seconds:g.seconds,lastPlayed:g.lastPlayed}))}));
+ handleIpc('community-upload',async()=>{if(require('./updates.cjs').status().status==='installing')throw Error('The launcher is restarting to install an update.');activeUploads++;try{return await require('./community.cjs').upload(win)}finally{activeUploads--}});
+ handleIpc('community-image',(_,userId,mediaId,full)=>require('./community.cjs').image(userId,mediaId,full===true));
+ handleIpc('community-delete',(_,id)=>require('./community.cjs').remove(win,id));
+ handleIpc('discord-friends',()=>require('./discord-social.cjs').status());
+ handleIpc('discord-friends-connect',()=>require('./discord-social.cjs').connect());
+ require('./discord-social.cjs').init();
+ handleIpc('open-discord-server',()=>services.discord.inviteUrl ? shell.openExternal(services.discord.inviteUrl) : Promise.resolve(false));
+ handleIpc('library',async()=>{const items=await read();return require('./steam-progress.cjs').enrich((await homeOrder.order(items)).map(g=>({...currentPlaytime(g),running:sessions.has(g.id)})))});
+ handleIpc('open-logs-folder',async(_,kind)=>{
+  let directory;
+  if(kind==='gta6')directory=path.join(userData,'NEXA GTA','logs');
+  else if(kind==='launcher')directory=crashLogger.directory;
+  else throw Error('Unknown logs folder.');
+  await fs.mkdir(directory,{recursive:true});
+  const error=await shell.openPath(directory);
+  if(error)throw Error('Could not open logs folder: '+error);
+  return {opened:true};
+ });
+ handleIpc('gta6-pagefile-drives',async()=>{const s=await require('./gta6-pagefile.cjs').inspect();return s.drives.map(d=>({drive:d.letter,free:d.free,activeMB:s.usage.filter(u=>u.name.toLowerCase().startsWith(d.letter.toLowerCase()+'\\')).reduce((n,u)=>n+u.mb,0)}))});
+ handleIpc('gta6-pagefile-drive',async(_,drive)=>{if(drive!=='auto'&&(typeof drive!=='string'||! /^[A-Z]:$/i.test(drive)))throw Error('Select an available local NTFS drive.');const value=drive==='auto'?'auto':drive.toUpperCase();if(value!=='auto'){const s=await require('./gta6-pagefile.cjs').inspect();if(!s.drives.some(d=>d.letter.toUpperCase()===value))throw Error('Selected paging-file drive is unavailable.');}await edit(items=>{if(sessions.has('gta-vi')||launchingGames.has('gta-vi'))throw Error('Close GTA VI before changing its paging-file drive.');const game=items.find(g=>g.id==='gta-vi');if(!game)throw Error('GTA VI not found.');game.gtaPagefileDrive=value;});win?.webContents.send('library-changed');return value;});
+ handleIpc('gta6-memory-setup',async(_,drive='auto')=>{if(sessions.has('gta-vi')||launchingGames.has('gta-vi'))throw Error('Close GTA VI before setting up memory.');launchingGames.add('gta-vi');pendingLaunches++;try{return await require('./gta6-pagefile.cjs').create().setup(drive)}finally{pendingLaunches--;launchingGames.delete('gta-vi')}});
+ handleIpc('gta6-render-resolution',async(_,resolution)=>{if(typeof resolution!=='string'||!Object.hasOwn(gta6Module.RENDER_RESOLUTIONS,resolution))throw Error('Select a supported rendering resolution.');if(sessions.has('gta-vi')||launchingGames.has('gta-vi'))throw Error('Close GTA VI before changing its render resolution.');launchingGames.add('gta-vi');try{await edit(async items=>{if(sessions.has('gta-vi'))throw Error('Close GTA VI before changing its render resolution.');const game=items.find(g=>g.id==='gta-vi');if(!game)throw Error('GTA VI not found.');await gta6.updateMenu(require('./gta6-menu-settings.cjs').resolutionMenu(resolution));game.gtaRenderResolution=resolution});win?.webContents.send('library-changed');return resolution}finally{launchingGames.delete('gta-vi')}});
+ handleIpc('gta6-save-folder',async()=>{const directory=await gta6.saveFolder();await fs.mkdir(directory,{recursive:true});const error=await shell.openPath(directory);if(error)throw Error('Could not open GTA VI save folder: '+error);return {opened:true,directory};});
+ handleIpc('gta6-f1-options',async()=>({fields:require('./gta6-f1-options.js').fields,bindings:require('./gta6-f1-options.js').bindings,values:await gta6.readMenu()}));
+ handleIpc('gta6-f1-set',async(_,key,value)=>{if(!require('./gta6-f1-options.js').validate(key,value))throw Error('Unsupported GTA VI setting.');if(sessions.has('gta-vi')||launchingGames.has('gta-vi'))throw Error('Close GTA VI before changing settings.');launchingGames.add('gta-vi');try{await gta6.updateMenu({[key]:value});win?.webContents.send('library-changed');return true}finally{launchingGames.delete('gta-vi')}});
+ handleIpc('gta6-graphics',async(_,patch)=>{const options=require('./gta6-graphics-options.js');options.validatePatch(patch);if(sessions.has('gta-vi')||launchingGames.has('gta-vi'))throw Error('Close GTA VI before changing graphics.');launchingGames.add('gta-vi');try{await edit(async items=>{if(sessions.has('gta-vi'))throw Error('Close GTA VI before changing graphics.');const game=items.find(g=>g.id==='gta-vi');if(!game)throw Error('GTA VI not found.');const next=options.normalize({...game.gtaGraphics,...patch});const changes=require('./gta6-menu-settings.cjs').graphicsMenu(patch,next);if(Object.keys(changes).length)await gta6.updateMenu(changes);game.gtaGraphics=next;});win?.webContents.send('library-changed');return true}finally{launchingGames.delete('gta-vi')}});
+ handleIpc('gta6-backend',async(_,backend,software)=>{if(backend!=='victory'||software!==false)throw Error('NEXA GTA uses the integrated hardware D3D12 runtime.');if(sessions.has('gta-vi')||launchingGames.has('gta-vi'))throw Error('Close GTA VI before changing its runtime.');await edit(items=>{const g=items.find(g=>g.id==='gta-vi');if(!g)throw Error('GTA VI not found.');g.gtaBackend=backend;g.gtaSoftwareRenderer=software});win?.webContents.send('library-changed');return true});
+ handleIpc('link',async(_,id)=>{const linkedGame=(await read()).find(g=>g.id===id);if(!linkedGame)throw Error('Game not found.');if(sessions.has(id))throw Error('Close the game before changing its installation path.');if(catalog.find(g=>g.id===id)?.pairingPending)throw Error('Pairing Coming Soon');if(id===gta6Module.GAME_ID){const pick=await dialog.showOpenDialog(win,{title:'Link GTA VI Xbox executable',...(linkedGame.gtaXboxExecutable?{defaultPath:linkedGame.gtaXboxExecutable}:{}),properties:['openFile'],filters:[{name:'GTA VI Xbox executable',extensions:['exe']}]});if(pick.canceled)return null;const file=await gta6.validateExecutable(pick.filePaths[0],{force:true});if(sessions.has(id)||launchingGames.has(id))throw Error('Close GTA VI before changing its executable.');return edit(items=>{const g=items.find(x=>x.id===id);g.gtaXboxExecutable=file;g.exe=gta6.executable();return g})}if(id==='ufc-6'){const pick=await dialog.showOpenDialog(win,{title:'Link EA SPORTS UFC 6 game folder',...(linkedGame.gameDirectory?{defaultPath:linkedGame.gameDirectory}:{}),properties:['openDirectory']});if(pick.canceled)return null;const directory=await portheon.validateGameDirectory(pick.filePaths[0]);return edit(items=>{const g=items.find(x=>x.id===id);g.gameDirectory=directory;g.exe=portheon.executable();return g})}if(id===defJamModule.GAME_ID){const pick=await dialog.showOpenDialog(win,{title:'Link Def Jam: Fight for NY ISO',...(linkedGame.isoFile?{defaultPath:linkedGame.isoFile}:{}),properties:['openFile'],filters:[{name:'Disc image',extensions:['iso']}]});if(pick.canceled)return null;const file=await defJam.validateIso(pick.filePaths[0]);return edit(items=>{const g=items.find(x=>x.id===id);g.isoFile=file;g.exe=defJam.executable();return g})}if(yuzuModule.supports(id)){const pick=await dialog.showOpenDialog(win,{title:'Link '+linkedGame.name+' Switch game file',...(linkedGame.gameFile?{defaultPath:linkedGame.gameFile}:{}),properties:['openFile'],filters:[{name:'Nintendo Switch game',extensions:['nsp','xci']}]});if(pick.canceled)return null;const file=await yuzuModule.validateFile(pick.filePaths[0]);if(sessions.has(id)||launchingGames.has(id))throw Error('Close the game before changing its game file.');return edit(items=>{const g=items.find(x=>x.id===id);g.gameFile=file;g.exe=yuzu.executable();return g})}const runtime=folderRuntime(id);if(runtime){const pick=await dialog.showOpenDialog(win,{title:'Link '+linkedGame.name+' '+folderConsole(id)+' game folder',...(linkedGame.gameDirectory?{defaultPath:linkedGame.gameDirectory}:{}),properties:['openDirectory']});if(pick.canceled)return null;const directory=await runtime.validateDirectory(pick.filePaths[0],id);if(sessions.has(id))throw Error('Close the game before changing its installation path.');return edit(items=>{const g=items.find(x=>x.id===id);g.gameDirectory=directory;g.exe=runtime.executable();return g})}const r=await dialog.showOpenDialog(win,{title:linkedGame.exe?'Change installation path':'Link this game’s Windows application',...(linkedGame.exe?{defaultPath:linkedGame.exe}:{}),properties:['openFile'],filters:[{name:'Windows application',extensions:['exe']}]});if(r.canceled)return null;const exe=r.filePaths[0];if(path.extname(exe).toLowerCase()!=='.exe')throw Error('Choose a Windows executable.');if(!(await fs.stat(exe)).isFile())throw Error('Application not found.');if(sessions.has(id))throw Error('Close the game before changing its installation path.');return edit(items=>{const g=items.find(x=>x.id===id);g.exe=exe;return g}).then(async game=>{await require('./save-monitor.cjs').status(game,true);return game})});
+ handleIpc('rename',(_,id,name)=>edit(items=>{const g=items.find(g=>g.id===id);if(g)g.name=String(name).trim().slice(0,80)||g.name}));
+ handleIpc('launch',async(_,id)=>{const launchUser=(await discordEntry.requireEntry()).id;if(require('./updates.cjs').status().status==='installing')throw Error('The launcher is restarting to install an update.');if(launchingGames.has(id))throw Error('This game is already launching.');if(rpcs3Module.supports(id)&&[...launchingGames,...sessions.keys()].some(rpcs3Module.supports))throw Error('Close the running PS3 game before launching another.');if(yuzuModule.supports(id)&&[...launchingGames,...sessions.keys()].some(yuzuModule.supports))throw Error('Close the running Switch game before launching another.');launchingGames.add(id);pendingLaunches++;try{const g=(await read()).find(g=>g.id===id);if(!g)throw Error('Game not found.');if(catalog.find(g=>g.id===id)?.pairingPending)throw Error('Pairing Coming Soon');if(!g.exe)throw Error('Use the three dots to link this game first.');if(sessions.has(id))throw Error('This game is already running.');const runtime=id===gta6Module.GAME_ID?gta6:id==='ufc-6'?portheon:id===defJamModule.GAME_ID?defJam:yuzuModule.supports(id)?yuzu:folderRuntime(id);let plan=runtime?await runtime.launchPlan(g):{exe:g.exe,args:[],cwd:path.dirname(g.exe)};if(id===gta6Module.GAME_ID)await require('./gta6-pagefile.cjs').create().beforeLaunch();await fs.access(plan.exe);if(id==='nba-2k23-next-gen')plan=await nba23Session.prepare(plan);await discordEntry.requireEntry({freshMembership:true,expectedUserId:launchUser});return await new Promise((resolve,reject)=>{const started=Date.now(),child=id==='nba-2k23-next-gen'?nba23Session.spawn(plan,spawn):spawn(plan.exe,plan.args,{cwd:plan.cwd,env:plan.env,stdio:'ignore',detached:true,windowsHide:Boolean(plan.windowsHide)});child.once('error',e=>{sessions.delete(id);publishPlaying();reject(Error('Could not launch this game: '+e.message))});child.once('spawn',()=>{sessions.set(id,started);publishPlaying();child.unref();edit(items=>{const game=items.find(x=>x.id===id);if(game)game.lastPlayed=started}).then(()=>{win?.webContents.send('library-changed');resolve(true)},()=>reject(Error('Game launched, but its recent-played order could not be saved.')))});child.once('exit',()=>{if(!sessions.has(id))return;const activeStarted=sessions.get(id);sessions.delete(id);publishPlaying();edit(items=>{const game=items.find(x=>x.id===id);if(game){game.seconds+=Math.max(0,(Date.now()-activeStarted)/1000)}}).then(()=>win?.webContents.send('library-changed'))})})}finally{pendingLaunches--;launchingGames.delete(id)}});
+ handleIpc('storage',async()=>{try{const stat=await fs.statfs(app.getPath('userData'));return {free:Number(stat.bavail)*Number(stat.bsize),total:Number(stat.blocks)*Number(stat.bsize)}}catch{return null}});
+ handleIpc('wallpaper',async()=>{const r=await dialog.showOpenDialog(win,{title:'Choose a background',properties:['openFile'],filters:[{name:'Images',extensions:['png','jpg','jpeg','webp','avif']}]});if(r.canceled)return null;const file=r.filePaths[0],data=await fs.readFile(file);if(data.length>25000000)throw Error('Choose an image under 25 MB.');return 'data:image/'+(path.extname(file).slice(1).replace('jpg','jpeg'))+';base64,'+data.toString('base64')});
+ win=new BrowserWindow({frame:false,autoHideMenuBar:true,width:1440,height:940,minWidth:1000,minHeight:700,title:'NEXAVERSE',icon:path.join(__dirname,'assets/launcher-icon.png'),backgroundColor:'#171a20',webPreferences:{additionalArguments:['--sony-version='+require('./package.json').version,...(fsSync.existsSync(path.join(__dirname,'assets','audio','firm-friends.mp3'))?['--nexaverse-music']:[])],preload:path.join(__dirname,'preload.cjs'),contextIsolation:true,nodeIntegration:false,sandbox:true,autoplayPolicy:'no-user-gesture-required'}});
+ win.on('blur',windowDrag.cancel);win.on('closed',windowDrag.cancel);
+ restoreBounds=win.getBounds();win.setBounds(screen.getDisplayMatching(restoreBounds).bounds);win.setMenu(null);
+ win.webContents.setWindowOpenHandler(()=>({action:'deny'}));win.webContents.on('will-navigate',e=>e.preventDefault());win.loadFile('index.html');
+});app.on('window-all-closed',()=>app.quit());

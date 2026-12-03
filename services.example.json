@@ -1,0 +1,16 @@
+{
+  "communityOrigin": "",
+  "nba23Origin": "",
+  "adminDiscordRoleId": "",
+  "links": {},
+  "discord": {
+    "clientId": "",
+    "guildId": "",
+    "inviteUrl": ""
+  },
+  "updates": {
+    "enabled": false,
+    "feedUrl": "",
+    "publisherName": ""
+  }
+}
