@@ -29,8 +29,9 @@ jobs:
         shell: pwsh
         run: |
           $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          if ($version -notmatch '^\d+\.\d+\.\d+$' -or $env:GITHUB_REF_NAME -ne "v$version") {
-            throw 'The release tag must match the stable version in package.json.'
+          $expected = '^v' + [regex]::Escape($version) + '(?:-preview\.[1-9]\d*)?$'
+          if ($version -notmatch '^\d+\.\d+\.\d+$' -or $env:GITHUB_REF_NAME -cnotmatch $expected) {
+            throw 'Use the package.json version, optionally followed by -preview.N.'
           }
           git merge-base --is-ancestor HEAD origin/main
           if ($LASTEXITCODE -ne 0) { throw 'Release tags must point to a commit on main.' }
@@ -38,12 +39,12 @@ jobs:
       - name: Test Discord access and updater guard
         run: node --test discord-membership.test.cjs discord-required.test.cjs services-admin.test.cjs updates-startup.test.cjs
       - name: Build unsigned test installer
-        if: github.ref_type != 'tag'
+        if: github.ref_type != 'tag' || contains(github.ref_name, '-preview.')
         env:
           NEXAVERSE_DISCORD_INVITE: ${{ vars.NEXAVERSE_DISCORD_INVITE }}
         run: npm run build:preview
       - name: Build signed release installer
-        if: github.ref_type == 'tag'
+        if: github.ref_type == 'tag' && !contains(github.ref_name, '-preview.')
         env:
           WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
           WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
@@ -51,7 +52,7 @@ jobs:
           NEXAVERSE_DISCORD_INVITE: ${{ vars.NEXAVERSE_DISCORD_INVITE }}
         run: npm run build:release
       - name: Verify the signed release
-        if: github.ref_type == 'tag'
+        if: github.ref_type == 'tag' && !contains(github.ref_name, '-preview.')
         shell: pwsh
         run: |
           $setup = 'dist/Nexaverse-Own-Setup.exe'
@@ -84,7 +85,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
-            release/Nexaverse-Own-Setup.exe release/Nexaverse-Own-Setup.exe.blockmap release/latest.yml \
+          files=(release/Nexaverse-Own-Setup.exe)
+          options=()
+          if [[ "$GITHUB_REF_NAME" == *-preview.* ]]; then
+            options+=(--prerelease --latest=false)
+          else
+            files+=(release/Nexaverse-Own-Setup.exe.blockmap release/latest.yml)
+          fi
+          gh release create "$GITHUB_REF_NAME" "${files[@]}" "${options[@]}" \
             --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "Nexaverse $GITHUB_REF_NAME" --generate-notes
