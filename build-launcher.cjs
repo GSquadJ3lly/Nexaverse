@@ -9,7 +9,7 @@ const defaults = require('./services.release.json');
 const mode=process.argv[2]||'preview';
 const signed=mode==='release';
 const {WIN_CSC_LINK,WIN_CSC_KEY_PASSWORD,NEXAVERSE_SIGNING_PUBLISHER,NEXAVERSE_DISCORD_INVITE}=process.env;
-const updateFeed='https://github.com/GSquadJ3lly/Nexaverse/releases/latest/download/';
+const {feedUrl:updateFeed}=require('./github-release-check.cjs');
 const buildSettings=path.join(__dirname,'services.build.json');
 
 async function main(){

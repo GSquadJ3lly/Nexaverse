@@ -93,6 +93,7 @@ function openConfiguredLink(id){
  const steamStartup=setTimeout(()=>syncSteamGames().catch(()=>{}),10000);steamStartup.unref();const steamTimer=setInterval(()=>syncSteamGames().catch(()=>{}),600000);steamTimer.unref();
  handleIpc('launcher-activity',()=>activity.status());
  handleIpc('check-updates',()=>require('./updates.cjs').check());
+ handleIpc('open-update-releases',()=>shell.openExternal(require('./github-release-check.cjs').releasesUrl));
  handleIpc('update-status',()=>require('./updates.cjs').status());
  handleIpc('download-update',()=>require('./updates.cjs').download());
  handleIpc('install-update',()=>{if(sessions.size)throw Error('Close your running games before restarting to update.');return require('./updates.cjs').install()});

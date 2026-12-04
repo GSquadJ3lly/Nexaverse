@@ -1,11 +1,12 @@
 const {app}=require('electron');
 const fs=require('node:fs'),path=require('node:path');
 const {updates:config}=require('./services-config.cjs');
+const {checkGitHub}=require('./github-release-check.cjs');
 const enabled=app.isPackaged&&config.enabled&&Boolean(config.feedUrl&&config.publisherName);
 const version=require('./package.json').version;
 let updater,checking=null,downloading=null,installing=null,started=false,restartAt=null,restartTimer=null;
 let options={canInstall:()=>true,beforeInstall:async()=>{},onState:()=>{}};
-let state=enabled ? {status:'idle',message:'Updates download and install automatically.',version} : {status:'disabled',message:'Updates are disabled.',version};
+let state=enabled ? {status:'idle',message:'Updates download and install automatically.',version} : {status:'idle',message:'Check GitHub for a Windows release. Automatic installation is inactive.',version};
 function set(patch){state={...state,...patch};try{options.onState({...state})}catch{}return {...state}}
 function failure(message){restartAt=null;set({status:'error',message,restartIn:null})}
 function client(){
@@ -45,13 +46,19 @@ function pulse(){
  if(state.status!=='restarting'||state.restartIn!==seconds)set({status:'restarting',restartIn:seconds,message:'Update downloaded. Restarting to install in '+seconds+' seconds…'});
 }
 async function check(){
- if(!enabled)return {...state};
+ if(!enabled){
+  if(checking)return checking;
+  set({status:'checking',message:'Checking GitHub Releases…',releaseTag:null});
+  checking=checkGitHub(version).then(info=>set(info),()=>set({status:'release-check-error',message:'Could not check GitHub Releases. Try again.'}));
+  try{return await checking}finally{checking=null}
+ }
  if(['ready','waiting','restarting','installing'].includes(state.status)||downloading)return {...state};
  if(checking)return checking;
  checking=Promise.resolve().then(async()=>{try{await client().checkForUpdates()}catch{failure('Could not check for updates. The launcher will retry automatically.')}return {...state}});
  try{return await checking}finally{checking=null}
 }
 async function download(){
+ if(!enabled)throw Error('Automatic installation is inactive.');
  if(downloading)return downloading;
  if(state.status!=='available')throw Error('Check for an available update first.');
  set({status:'downloading',progress:0,message:'Downloading update · 0%'});
@@ -59,6 +66,7 @@ async function download(){
  try{await downloading;return {...state}}catch{failure('Download failed. The launcher will retry automatically.');return {...state}}finally{downloading=null}
 }
 async function install(){
+ if(!enabled)throw Error('Automatic installation is inactive.');
  if(installing)return installing;
  if(!['ready','waiting','restarting'].includes(state.status))throw Error('No update is ready to install.');
  const reason=blockedReason();if(reason){pulse();throw Error(reason)}

@@ -1,6 +1,6 @@
 {
   "name": "nexaverse-own-dev",
-  "version": "0.1.98",
+  "version": "0.1.99",
   "private": true,
   "main": "main.cjs",
   "description": "Independent console-style Windows game launcher",
@@ -38,6 +38,7 @@
       "steam-auth.cjs",
       "steam-progress.cjs",
       "updates.cjs",
+      "github-release-check.cjs",
       "window-drag.cjs",
       "app.js",
       "friends-game.js",

@@ -52,6 +52,8 @@ Der Worker verwendet standardmäßig den R2-Bucket `nexaverse-own-community-data
 
 ### Windows-Installer und automatische Updates
 
+Unter **Settings → System → Check GitHub for updates** prüft Nexaverse das Repository `GSquadJ3lly/Nexaverse` auf Windows-Installer. Der Entwicklungslauncher und unsignierte Vorabversionen bieten einen Link zu GitHub für den manuellen Download. Signierte Installationen laden passende Updates selbst herunter und installieren sie nach Schließen laufender Spiele und Transfers.
+
 Unter **Actions → Windows installer** erzeugt ein manueller Lauf einen unsignierten Test-Installer als Workflow-Artefakt. Ein Tag wie `v0.1.98-preview.1` veröffentlicht denselben Installer als Vorabversion unter **Releases**, mit deaktivierten Updates. Für einen regulären Release müssen in GitHub die Secrets `WIN_CSC_LINK` und `WIN_CSC_KEY_PASSWORD` für ein vertrauenswürdiges Windows-Code-Signaturzertifikat sowie die Variable `NEXAVERSE_SIGNING_PUBLISHER` mit dem Namen des Unterzeichners eingerichtet sein. `NEXAVERSE_DISCORD_INVITE` kann optional als öffentliche Repository-Variable gesetzt werden.
 
 Ein Versions-Tag wie `v0.1.99` für den passenden Commit auf `main` muss der Version in `package.json` entsprechen. GitHub erstellt dann den signierten Windows-x64-Installer und veröffentlicht ihn zusammen mit `latest.yml` und der Blockmap unter **Releases**. Signierte Installationen prüfen auf spätere Updates über dieses Repository. Die öffentlichen Installer enthalten den Launcher mit seinen Dienstadressen. Spiele, Emulatoren, Musik und lokale Einstellungen sind nicht enthalten.

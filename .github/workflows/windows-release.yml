@@ -37,7 +37,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Release tags must point to a commit on main.' }
       - run: npm ci
       - name: Test Discord access and updater guard
-        run: node --test discord-membership.test.cjs discord-required.test.cjs services-admin.test.cjs updates-startup.test.cjs
+        run: node --test discord-membership.test.cjs discord-required.test.cjs services-admin.test.cjs updates-startup.test.cjs github-release-check.test.cjs
       - name: Build unsigned test installer
         if: github.ref_type != 'tag' || contains(github.ref_name, '-preview.')
         env:
